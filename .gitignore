@@ -1,0 +1,43 @@
+# Local snapshots, papers, captures, checkpoints and model files
+/versions/
+*.zip
+*.pdf
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.pcap
+*.pcapng
+**/data/
+**/checkpoints/
+**/models/
+**/runs/
+**/work/
+*.log
+
+# Machine-specific experiment notes (the public guide is at the repository root)
+/reproduction/README.md
+/reproduction/COLLABORATION.md
+/reproduction/FACTORIAL.md
+/reproduction/LINK_DIAGNOSIS.md
+/reproduction/PANEL.md
+/reproduction/REPRODUCTION.md
+/reproduction/ZERO_SHOT.md
+
+# Local settings and environments
+.env
+.env.*
+*.pem
+*.key
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.idea/
+.vscode/
+.codex/
+.DS_Store
+Thumbs.db

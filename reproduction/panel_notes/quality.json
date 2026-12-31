@@ -1,0 +1,26 @@
+[
+  {
+    "role": "quality",
+    "id": "quality-1",
+    "signature": "persistent increase in round trip latency",
+    "note": "从首段到末段持续上升的往返时延是质量恶化证据，同时检查是否有负载突增。"
+  },
+  {
+    "role": "quality",
+    "id": "quality-2",
+    "signature": "persistent receiver packet loss with stable or missing latency",
+    "note": "接收侧持续丢包能独立反映损伤，即使发送侧时延正常或不可测。"
+  },
+  {
+    "role": "quality",
+    "id": "quality-3",
+    "signature": "brief latency peaks or sporadic loss",
+    "note": "零星慢窗口可能来自排队，检查末段超限占比与持续丢包，勿把峰值当成持续退化。"
+  },
+  {
+    "role": "quality",
+    "id": "quality-4",
+    "signature": "stable delay and little loss",
+    "note": "负载升高可能没有伴随质量退化。稳定的时延和低丢包应独立保留。"
+  }
+]

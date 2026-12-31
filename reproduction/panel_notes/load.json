@@ -1,0 +1,26 @@
+[
+  {
+    "role": "load",
+    "id": "load-1",
+    "signature": "very large sustained throughput relative to peers",
+    "note": "同侧多条链路作对照。若高分位和中位数都很突出，应保留强负载证据，另核实质量。"
+  },
+  {
+    "role": "load",
+    "id": "load-2",
+    "signature": "throughput rises late compared with own baseline",
+    "note": "全程中位数可能掩盖末段突增，应比较同条链路前后两段及同时段其他链路。"
+  },
+  {
+    "role": "load",
+    "id": "load-3",
+    "signature": "brief peak but typical median throughput",
+    "note": "短时峰值占比很小，要结合多窗口占比，单个尖峰不足以证明持续高负载。"
+  },
+  {
+    "role": "load",
+    "id": "load-4",
+    "signature": "steady throughput near peer levels",
+    "note": "相对同侧其他链路和自身基线均稳定时，时延恶化不能单独证明负载异常。"
+  }
+]
