@@ -1,4 +1,4 @@
-from prepare import dumps
+from data import dumps
 
 ROLES = {
     "planner": "统筹专家",

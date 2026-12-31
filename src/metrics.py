@@ -4,7 +4,7 @@ from collections import Counter
 from pathlib import Path
 from statistics import mean
 
-from prepare import dumps, read, rows, save
+from data import dumps, read, rows
 
 
 def ratio(a, b):

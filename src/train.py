@@ -1,13 +1,12 @@
 import argparse
-import hashlib
 import math
 import os
 import random
-import time
 from pathlib import Path
 
 from experts import ROLES
-from prepare import dumps, rows, save
+from data import rows, save
+from model import load_base
 
 
 def split(examples, seed):
@@ -33,26 +32,6 @@ def encode(tokenizer, record, limit):
     return full, [-100] * len(before) + full[len(before):]
 
 
-def load_base(path, training=False):
-    import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer
-
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("Select a bf16 GPU via CUDA_VISIBLE_DEVICES")
-    if torch.cuda.mem_get_info()[0] < 24 * 2**30:
-        raise RuntimeError("Less than 24 GiB available. Select a less busy GPU.")
-    tok = AutoTokenizer.from_pretrained(path, local_files_only=True)
-    if tok.pad_token_id is None:
-        tok.pad_token = tok.eos_token
-    model = AutoModelForCausalLM.from_pretrained(
-        path, local_files_only=True, torch_dtype=torch.bfloat16,
-        device_map={"": 0}, use_safetensors=True, attn_implementation="sdpa")
-    if training:
-        model.config.use_cache = False
-        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    return model, tok
-
-
 def batches(data, size, torch, pad):
     for i in range(0, len(data), size):
         part = data[i:i+size]
@@ -66,10 +45,9 @@ def batches(data, size, torch, pad):
 def fit(a):
     import torch
     import transformers
-    import peft
     from peft import LoraConfig, get_peft_model
 
-    if min(a.batch, a.accum, a.epochs, a.rank, a.limit) <= 0 or a.max_steps < 0 or a.lr <= 0:
+    if min(a.batch, a.accum, a.epochs, a.rank, a.limit) <= 0 or a.lr <= 0:
         raise ValueError("Invalid training arguments")
     if a.out.exists():
         raise FileExistsError(f"Use a new output path, found {a.out}")
@@ -81,14 +59,9 @@ def fit(a):
     torch.manual_seed(a.seed)
     base, tokenizer = load_base(a.base, training=True)
     model = None
-    config = {"args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items()},
-              "versions": [torch.__version__, transformers.__version__, peft.__version__],
-              "sha256": hashlib.sha256(a.corpus.read_bytes()).hexdigest(),
-              "source": sorted({x["source"] for x in examples}), "results": {}}
     a.out.mkdir(parents=True)
-    save(a.out / "run.json", config)
+    results = {}
     for role, (tr, val) in splits.items():
-        start = time.monotonic()
         rng = random.Random(a.seed)
         def tokenized(data):
             return [item for rec in data if (item := encode(tokenizer, rec, a.limit))]
@@ -114,57 +87,40 @@ def fit(a):
                 param.data = param.data.float()
         opt = torch.optim.AdamW(params, lr=a.lr, weight_decay=0.)
         total = math.ceil(len(train) / (a.batch * a.accum)) * a.epochs
-        if a.max_steps:
-            total = min(total, a.max_steps)
         schedule = transformers.get_cosine_schedule_with_warmup(opt, int(total * .1), total)
-        torch.cuda.reset_peak_memory_stats()
-        losses = []
+        step = 0
         model.train()
         for epoch in range(a.epochs):
             rng.shuffle(train)
             for pos in range(0, len(train), a.batch * a.accum):
                 part = train[pos:pos + a.batch * a.accum]
                 opt.zero_grad(set_to_none=True)
-                raw_loss = 0.
                 ntok = sum(sum(t != -100 for t in labels) for _, labels in part)
                 for batch in batches(part, a.batch, torch, tokenizer.pad_token_id):
                     loss = model(**batch).loss * (batch["labels"].ne(-100).sum() / ntok)
                     if not torch.isfinite(loss):
                         raise RuntimeError(f"{role}: nonfinite loss")
                     loss.backward()
-                    raw_loss += loss.item()
                 norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
-                if not losses and norm.item() == 0:
+                if not step and norm.item() == 0:
                     raise RuntimeError("No gradient reached the active adapter")
                 opt.step()
                 schedule.step()
-                losses.append(raw_loss)
-                if len(losses) % 10 == 0 or len(losses) == total:
-                    print(role, len(losses), "/", total, "loss", round(raw_loss, 4), flush=True)
-                if len(losses) >= total:
-                    break
-            if len(losses) >= total:
-                break
+                step += 1
         opt.zero_grad(set_to_none=True)
         del opt, schedule
         model.eval()
         dev_losses = []
         with torch.inference_mode():
-            for batch in batches(dev[:1] if a.max_steps else dev, a.batch, torch, tokenizer.pad_token_id):
+            for batch in batches(dev, a.batch, torch, tokenizer.pad_token_id):
                 dev_losses.append((model(**batch).loss.item(), batch["labels"].ne(-100).sum().item()))
         val_loss = sum(x * n for x, n in dev_losses) / sum(n for _, n in dev_losses)
         if not math.isfinite(val_loss):
             raise RuntimeError(f"{role}: nonfinite validation loss")
         model.save_pretrained(a.out, selected_adapters=[role], save_embedding_layers=False)
-        result = {"train": len(train), "validation": len(dev), "validation_used": 1 if a.max_steps else len(dev),
-                  "over_limit": len(tr)+len(val)-len(train)-len(dev), "steps": total, "loss": losses,
-                  "validation_loss": val_loss, "trainable": sum(p.numel() for p in params),
-                  "adapter_dtype": str(params[0].dtype),
-                  "peak_GiB": round(torch.cuda.max_memory_allocated()/2**30, 2),
-                  "seconds": round(time.monotonic()-start, 2)}
-        config["results"][role] = result
-        save(a.out / "run.json", config)
-        print(dumps({role: {k: v for k, v in result.items() if k != "loss"}}), flush=True)
+        results[role] = dict(train=len(train), validation=len(dev), steps=step, validation_loss=val_loss)
+        save(a.out / "run.json", results)
+        print(role, results[role], flush=True)
 
 
 if __name__ == "__main__":
@@ -181,5 +137,4 @@ if __name__ == "__main__":
     parser.add_argument("--accum", type=int, default=8)
     parser.add_argument("--limit", type=int, default=3072)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max-steps", type=int, default=0, help="Smoke test cap per role, validation on one prompt")
     fit(parser.parse_args())

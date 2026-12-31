@@ -3,22 +3,18 @@ import hashlib
 import os
 from pathlib import Path
 
-from backends import LocalLLM
+from model import LocalLLM
 from memory import Archive
 from metrics import score
 from pipeline import Tree
-from prepare import dumps, read, rows, save
+from data import dumps, read, rows, save
 
 
 def replay(a):
     if a.online and (a.no_private or a.diagnostic_only):
         raise ValueError("Online updates require review and private memory")
-    if a.limit is not None and a.limit < 1:
-        raise ValueError("Limit must be positive")
     path = a.data / "evidence.jsonl"
     records = sorted(rows(path), key=lambda r: r["id"])
-    if a.limit:
-        records = records[:a.limit]
     if not records:
         raise ValueError("Empty evidence")
     a.out.mkdir(parents=True, exist_ok=False)
@@ -32,14 +28,10 @@ def replay(a):
     with (a.out / "predictions.jsonl").open("w", encoding="utf-8") as f:
         for rec in records:
             result = tree.run(rec)
-            result["calls"], engine.calls = engine.calls, []
             f.write(dumps(result) + "\n")
             f.flush()
             predictions.append(result)
     labels = read(a.data / "labels.json")
-    if a.limit:
-        chosen = {p["id"] for p in predictions}
-        labels = [r for r in labels if r["id"] in chosen]
     result = score(labels, predictions)
     save(a.out / "metrics.json", result)
     print(dumps(result))
@@ -54,7 +46,6 @@ if __name__ == "__main__":
     mode.add_argument("--shared", type=Path)
     parser.add_argument("--data", type=Path, default=Path("work"))
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--limit", type=int)
     parser.add_argument("--votes", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--threshold", type=float, default=.5)

@@ -1,14 +1,30 @@
-import json
-from dataclasses import dataclass
-from pathlib import Path
+"""Frozen-model five-way diagnosis with a baseline and four paired review conditions."""
+import math
+import random
+from collections import Counter
+from statistics import mean
 
-from frozen_roles import BALANCED, choices
-from collaboration import ANSWERS, Team, detailed, probability, vote
-from link_profile import describe_profile
-from memory import Archive
-from panel_tools import ROLES, TOOLS, streams
-from prepare import read
+from experts import GUIDES, ROLES
+from signals import ROLES as REVIEWERS, TOOLS, streams, profile, symptoms, describe_profile
 
+OPTIONS = [
+    ((), "正常"),
+    (("appdown",), "应用崩溃"),
+    (("traffic",), "异常流量"),
+    (("delayloss",), "时延或丢包"),
+    (("delayloss", "traffic"), "时延或丢包与异常流量并发"),
+]
+ANSWERS = (
+    "正常运行，负载平稳，质量和连续性没有明显问题",
+    "应用崩溃，特征为其他业务仍在传输而单条连接提前停止",
+    "异常流量，负载升高但没有独立的持续时延或丢包现象",
+    "时延或丢包，质量显著恶化，但没有数量级的流量激增",
+    "并发故障，极高负载与持续时延或丢包同时存在",
+)
+FOCUS = ("连接连续性", "吞吐强度", "时延与丢包")
+TEMPERATURE = .5
+MIN_PROB = .5
+SEEDS = tuple(range(10))
 VIEWS = {
     "continuity": "你负责连接连续性复核。检查同一接收端是否只有一条连接持续早停，区分短暂空窗和整体收尾。",
     "load": "你负责流量复核。检查同侧链路的相对强度和首末段变化，区分短时峰值、持续偏高和数量级激增。",
@@ -16,125 +32,139 @@ VIEWS = {
 }
 COMMON = "你负责全局复核。独立核对连接连续性、流量和链路质量。"
 TASK = "请综合全局观测选择完整场景，允许并发。缺测不代表异常，明确的单链路中断优先。"
+# (specialized instructions, isolated tool results and notes)
+FACTORIAL = {"A": (False, False), "B": (True, False),
+             "C": (False, True), "D": (True, True)}
 
 
-@dataclass(frozen=True)
-class Variant:
-    angles: bool = True
-    scoped: bool = True
+def describe(flags):
+    words = []
+    if flags["early"]:
+        words.append("connection stopped early")
+    if flags["lag"]:
+        words.append("sustained latency increase")
+    if flags["loss"]:
+        words.append("persistent packet loss")
+    load = flags["load"]
+    if load in ("extreme", "raised"):
+        words.append("extremely high throughput" if load == "extreme" else "raised throughput")
+    if None in flags.values():
+        words.append("incomplete measurements")
+    return " and ".join(words) or "stable network measurements"
 
 
-FACTORIAL = {
-    "A": Variant(angles=False, scoped=False),
-    "B": Variant(angles=True, scoped=False),
-    "C": Variant(angles=False, scoped=True),
-    "D": Variant(angles=True, scoped=True),
-}
+def probability(logits):
+    if len(logits) != len(OPTIONS) or not all(map(math.isfinite, logits)):
+        raise ValueError("Expected five finite scores")
+    weights = [math.exp((x-max(logits))/TEMPERATURE) for x in logits]
+    return [v/sum(weights) for v in weights]
 
 
-class Desk:
-    """A private specialist has one bound measurement function and one read-only index."""
-    def __init__(self, role, vector, folder):
-        self.role = role
-        self.__measure = TOOLS[role]
-        self.__index = Archive()
-        self.__index.vector = vector
-        entries = read(folder / (role + ".json"))
-        if (not entries or any(e["role"] != role or not e["id"].startswith(role+"-") for e in entries)
-                or len({e["id"] for e in entries}) != len(entries)):
-            raise ValueError("Wrong private pool for " + role)
-        self.__index.entries = entries
-
-    def measure(self, flow):
-        return self.__measure(flow)
-
-    def retrieve(self, finding):
-        if finding.role != self.role:
-            raise PermissionError("Cross-role lookup")
-        if not finding.measures:
-            return None
-        sim, idx = self.__index.nearest(self.role, finding.query)
-        if idx is None or sim < .3:
-            return None
-        item = self.__index.entries[idx]
-        return {"id": item["id"], "similarity": round(sim, 5), "note": item["note"]}
+def vote(scores, seed):
+    if set(scores) != set(REVIEWERS):
+        raise ValueError("Expected all three reviewer roles")
+    distributions = [probability(scores[r]) for r in REVIEWERS]
+    picks = [random.Random(f"{seed}/{j}").choices(range(len(p)), weights=p, k=1)[0]
+             for j, p in enumerate(distributions)]
+    winner, n = Counter(picks).most_common(1)[0]
+    probs = [mean(x) for x in zip(*distributions)]
+    failure = ("no_majority" if n < 2 else
+               "low_probability" if probs[winner] < MIN_PROB else None)
+    return dict(votes=picks, probabilities=probs, support=n, failure=failure,
+                choice=winner if not failure else None)
 
 
-def offices(library, folder=None):
-    folder = folder or Path(__file__).with_name("panel_notes")
-    return {r: Desk(r, library.encoder.vector, folder) for r in ROLES}
+def observed(v):
+    return {True: "有", False: "无", None: "缺测"}[v]
 
 
-def visible_note(role, mode, notes):
-    if mode.scoped:
-        return notes[role]
-    selected = [notes[r] for r in ROLES if notes[r] is not None]
-    if not selected:
-        return None
-    return dict(id="|".join(n["id"] for n in selected),
-                similarity=[n["similarity"] for n in selected],
-                note="".join(n["note"] for n in selected))
+def detailed(s):
+    level = {"extreme": "极高，超过常态一个数量级或更高",
+             "raised": "偏高，但没有达到数量级突增", "usual": "平稳", None: "缺测"}
+    return (f"负载水平：{level[s['load']]}。\n持续时延上升：{observed(s['lag'])}。\n"
+            f"持续丢包：{observed(s['loss'])}。\n单条连接明显提前停止：{observed(s['early'])}。")
 
 
-def instructions(role, mode, findings, note, report, profile, turn):
-    system = (VIEWS[role] if mode.angles else COMMON) + TASK
-    if note:
-        system += ("本岗位经验，仅供核查：" if mode.scoped else "共享经验，仅供核查：") + note["note"]
-    evidence = detailed(report["flags"])
-    if mode.scoped and not turn:
-        evidence += "\n专项观测：" + findings[role].text
-    else:
-        evidence += "\n核查观测：\n" + "\n".join(findings[r].text for r in ROLES)
-    if turn:
-        evidence += "\n补充原始量化摘要：" + describe_profile(profile)
-        evidence += "\n上轮意见作废。对照三项观测重新独立判断。"
-    return system, evidence + "\n哪项与以上观测最符合？"
+class Review:
+    def __init__(self, model, indexes, event):
+        self.choose = model.choose
+        self.indexes = indexes
+        self.flows = streams(event["windows"])
+        self.profile = event["profile"]
+        if profile(self.flows) != self.profile:
+            raise ValueError("Profile disagrees with ten-second windows")
+        self.flags = symptoms(self.profile)
+        self.strategy = self.plan(len(event["nodes"]), len(event["edges"]))
+        self.focus = self.collect()
+        self.findings = {r: TOOLS[r](self.flows) for r in REVIEWERS}
+        self.notes = {r: self.retrieve(r, item.query) if item.measures else ""
+                      for r, item in self.findings.items()}
 
+    def retrieve(self, role, query):
+        return "".join(self.indexes[role].lookup(role, query))
 
-class Panel(Team):
-    def __init__(self, engine, library, record, sequence, desks, mode):
-        super().__init__(engine, library, record, sequence)
-        self.desks, self.config = desks, mode
+    def context(self, role, query, extra):
+        note = self.retrieve(role, query)
+        guide = GUIDES[role] if role != "analyst" else ""
+        return "你是网络运维" + ROLES[role] + "。" + guide + ("参考经验：" + note if note else "") + extra
 
-    def prepare_round(self, turn):
-        if turn in self.reports:
-            return self.reports[turn]
+    def plan(self, nodes, edges):
+        missing = None in self.profile.values()
+        query = "network with incomplete measurements" if missing else "network with many nodes and multiple flows"
+        system = self.context("planner", query, "优先补齐缺项。" if missing else "综合扫描可用的链路和时序。")
+        coverage = "有缺项" if missing else "字段齐全"
+        question = (f"核查连接连续性、吞吐和质量，诊断当前网络场景。网络有{nodes}个观测节点，{edges}条边。"
+                    f"十秒窗口摘要{coverage}。选择首轮采集策略。")
+        options = ("先用已有的链路摘要，分歧时重新计算窗口", "先核对原始窗口并补充链路定量证据")
+        scores = self.choose("planner", system, question, options)
+        return scores.index(max(scores))
+
+    def collect(self):
+        extra = "停传比较限于同一接收端。" if self.flags["early"] is not None else "无可靠停传对照。"
+        system = self.context("collector", describe(self.flags), extra)
+        scores = self.choose("collector", system, detailed(self.flags) + "\n哪项观测最需要分析专家复核？", FOCUS)
+        return FOCUS[scores.index(max(scores))]
+
+    def baseline(self, turn):
+        extra = "有明确早停证据。" if self.flags["early"] else ""
+        system = self.context("analyst", describe(self.flags), extra)
+        system += "根据链路测量判断故障，明确的单链路中断优先。缺测不代表异常。"
+        question = "整理专家建议复核" + self.focus + "，请独立核对全部证据。\n" + detailed(self.flags)
+        if turn or self.strategy:
+            question += "\n窗口复核：" + describe_profile(self.profile)
         if turn:
-            self.board.reset("review_disagreement")
-        src = self.board.read("source")
-        flow = streams(json.loads(src["windows"]))
-        findings = {r: self.desks[r].measure(flow) for r in ROLES}
-        notes = {r: self.desks[r].retrieve(findings[r]) for r in ROLES}
-        graph = {"plan": ((), self.plan),
-                 "collect": (("plan",), lambda plan: self.collect(plan, turn))}
-        secret = {}
+            question += "\n上轮结论已作废。本轮重新检查强度、连续性和质量是否分别满足条件。"
+        logits = self.choose("analyst", system, question + "\n哪项与以上观测最符合？", ANSWERS)
+        return dict.fromkeys(REVIEWERS, logits)
 
-        def review(role, report):
-            note = visible_note(role, self.config, notes)
-            sys, q = instructions(role, self.config, findings, note, report, src["profile"], turn)
-            # In the common-prompt control re-use its one distribution, as in V3.
-            tag = "analyst_" + role if self.config.angles else "analyst_common"
-            scores, key = choices(self.model, tag, sys, q, ANSWERS, BALANCED)
-            self.calls.append({"role": tag, "call": key,
-                               "retrieved": len(note["id"].split("|")) if note else 0})
-            secret[role] = {"call": key, "logits": scores, "probabilities": probability(scores),
-                            "top": scores.index(max(scores)), "finding": findings[role].text,
-                            "case_id": note["id"] if note else None,
-                            "similarity": note["similarity"] if note else None}
-            # No reviewer reads another reviewer's private note, vote or logits.
-            return {"sealed": True}
+    def panel(self, mode, turn):
+        angles, scoped = FACTORIAL[mode]
+        sealed = {}
+        for role in REVIEWERS:
+            note = self.notes[role] if scoped else "".join(self.notes.values())
+            system = (VIEWS[role] if angles else COMMON) + TASK
+            if note:
+                system += ("本岗位经验，仅供核查：" if scoped else "共享经验，仅供核查：") + note
+            evidence = detailed(self.flags)
+            if scoped and not turn:
+                evidence += "\n专项观测：" + self.findings[role].text
+            else:
+                evidence += "\n核查观测：\n" + "\n".join(self.findings[r].text for r in REVIEWERS)
+            if turn:
+                evidence += "\n补充原始量化摘要：" + describe_profile(self.profile)
+                evidence += "\n上轮意见作废。对照三项观测重新独立判断。"
+            tag = "analyst_" + role if angles else "analyst_common"
+            sealed[role] = self.choose(tag, system, evidence + "\n哪项与以上观测最符合？", ANSWERS)
+        return sealed
 
-        for role in ROLES:
-            graph[role] = (("collect",), lambda report, r=role: review(r, report))
-        graph["sealed"] = (ROLES, lambda *results: all(x["sealed"] for x in results))
-        if not self.board.request("sealed", graph):
-            raise ValueError("A review was not sealed")
-        self.reports[turn] = (secret, self.board.request("collect", graph),
-                             self.board.request("plan", graph), list(self.calls), list(self.board.trace))
-        return self.reports[turn]
-
-    def assess(self, reviews, seed, turn):
-        decision = vote({r: s["logits"] for r, s in reviews.items()}, seed)
-        divided = len(set(decision["votes"])) > 1
-        retry = bool(not turn and (divided or decision["failure"]))
-        return dict(reviewers=reviews, retry=retry, **decision), retry
+    def predict(self, mode, sequence):
+        rounds = {}
+        for seed in SEEDS:
+            for turn in range(2):
+                if turn not in rounds:
+                    rounds[turn] = self.baseline(turn) if mode == "v3" else self.panel(mode, turn)
+                result = vote(rounds[turn], f"{seed}/{sequence}/{turn}")
+                divided = mode != "v3" and len(set(result["votes"])) > 1
+                if not divided and not result["failure"]:
+                    break
+            yield seed, result["choice"], turn + 1

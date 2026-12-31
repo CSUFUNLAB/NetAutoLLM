@@ -4,7 +4,7 @@ from time import perf_counter
 
 from experts import messages, observe, plan_input
 from memory import Archive, signature
-from prepare import FAULTS
+from data import FAULTS
 
 
 def valid_nodes(items, ids):
