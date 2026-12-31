@@ -1,8 +1,6 @@
-"""Model interfaces have no access to reference labels or source paths."""
 import json
 from pathlib import Path
 
-from curriculum import proposal
 from experts import ROLES
 from prepare import read
 
@@ -60,42 +58,3 @@ class LocalLLM:
         texts = self.tok.batch_decode(out[:, size:], skip_special_tokens=True)
         self.calls.append({"role": role, "input_tokens": size, "generated": texts})
         return [decode(t) for t in texts]
-
-
-class Rules:
-    """Transparent sanity baseline. Never call it to fill in failed model predictions."""
-    @staticmethod
-    def rank(nodes):
-        scored = []
-        for key, d in nodes.items():
-            signals = {"appdown": max(d.get("zero_pct", 0)/30, (1-d.get("tail_ratio", 1))/.95),
-                       "traffic": max(d.get("pps_max", 0)/400, d.get("peak_ratio", 0)/6),
-                       "delayloss": max(d.get("loss_max", 0)/15, d.get("rtt_max", 0)/300),
-                       "signal": (100-d.get("signal_min", 100))/70, "cpu": d.get("cpu_max", 0)/95}
-            for fault, value in signals.items():
-                if value >= 1:
-                    scored.append((value, fault, int(key)))
-        scored.sort(reverse=True)
-        return (list(dict.fromkeys(t[1] for t in scored))[:2],
-                list(dict.fromkeys(t[2] for t in scored))[:3])
-
-    def ask(self, role, chat, count=1):
-        x = json.loads(chat[-1]["content"])
-        if role == "planner":
-            result = {"tools": x["available"]}
-        elif role == "collector":
-            _, focus = self.rank(x["nodes"])
-            result = {"focus": focus, "summary": f"观测到{len(x['nodes'])}个节点，阈值重点节点{focus}"}
-        elif role == "analyst":
-            if "nodes" not in x:
-                return [{}] * count
-            faults, nodes = self.rank(x["nodes"])
-            result = {"faults": sorted(faults), "nodes": nodes, "confidence": 1.}
-        elif role == "executor":
-            result = proposal(x["diagnosis"])
-        elif role == "tester":
-            result = {"approve": all(x["proposal"].values()), "feedback": "仅核验建议是否包含回退及验收字段"}
-        else:
-            result = {"case": x.get("report", {}).get("summary", "") + "，建议复核" + str(x["diagnosis"]["faults"]),
-                      "scores": [5]*4}
-        return [result] * count

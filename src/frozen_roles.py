@@ -1,11 +1,21 @@
-"""Constrained answers for decisions, free text for draft plans. One frozen HF model."""
 import hashlib
 import json
 import math
 from statistics import mean
 
-from closed_set import LETTERS
 from prepare import dumps
+
+
+OPTIONS = [
+    ((), "正常"),
+    (("appdown",), "应用崩溃"),
+    (("traffic",), "异常流量"),
+    (("delayloss",), "时延或丢包"),
+    (("delayloss", "traffic"), "时延或丢包与异常流量并发"),
+]
+LETTERS = "ABCDE"
+ORDERS = [[0, 1, 2, 3, 4], [3, 4, 0, 1, 2]]
+BALANCED = ORDERS + [[(i + shift) % 5 for i in range(5)] for shift in (1, 2, 4)]
 
 
 def permute_scores(logits, orders):
@@ -41,16 +51,11 @@ class Frozen:
                  for p in prompts]
         inputs = self.tok(texts, padding=True, add_special_tokens=False, return_tensors="pt").to("cuda")
         start = inputs["input_ids"].shape[1]
-        if start + (144 if not width else 1) > self.model.config.max_position_embeddings:
+        if start + 1 > self.model.config.max_position_embeddings:
             raise ValueError("Context overflow")
         with torch.inference_mode():
-            if width:
-                scores = self.model(**inputs, use_cache=False, logits_to_keep=1).logits
-                value = scores[:, -1, self.codes[:width]].float().cpu().tolist()
-            else:
-                tokens = self.model.generate(**inputs, max_new_tokens=144, do_sample=False,
-                    pad_token_id=self.tok.pad_token_id, top_p=1., temperature=1.)
-                value = self.tok.decode(tokens[0, start:], skip_special_tokens=True).strip()
+            scores = self.model(**inputs, use_cache=False, logits_to_keep=1).logits
+            value = scores[:, -1, self.codes[:width]].float().cpu().tolist()
         self.cache[key] = value
         with self.path.open("a", encoding="utf-8") as f:
             f.write(dumps({"key": key, "role": role, "prompts": prompts,

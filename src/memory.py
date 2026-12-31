@@ -1,4 +1,3 @@
-"""Per-role, opt-in case memory. Update after a completed replay, without labels."""
 import math
 import re
 from collections import Counter

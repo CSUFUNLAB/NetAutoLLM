@@ -1,4 +1,3 @@
-"""Read-only import of the Wi-Fi captures. Keep evidence and weak labels separate."""
 import argparse
 import csv
 import hashlib
@@ -222,18 +221,7 @@ def capture(path, seconds, stats):
     return fingerprint, evidence, windows
 
 
-def legacy_audit(path):
-    data = read(path)
-    groups = defaultdict(list)
-    for x in data:
-        for chat in x["conversations"]:
-            groups[x["role"]].append((chat["user_input"], chat["assistant_response"]))
-    return {k: {"records": len(v), "inputs": len(set(a for a, _ in v)),
-                "answers": len(set(b for _, b in v)), "distinct_pairs": len(set(v))}
-            for k, v in groups.items()}
-
-
-def prepare(data, out, seconds=10, legacy=None):
+def prepare(data, out, seconds=10):
     if seconds <= 0:
         raise ValueError("window must be positive")
     out.mkdir(parents=True, exist_ok=True)
@@ -269,8 +257,6 @@ def prepare(data, out, seconds=10, legacy=None):
               "skipped": skipped, "window_s": seconds, "scanned": dict(stats),
               "node_counts": dict(Counter(x["n_nodes"] for x in labels)),
               "missing_root_cases": sum(bool(x["missing_roots"]) for x in labels)}
-    if legacy:
-        report["legacy"] = legacy_audit(legacy)
     save(out / "labels.json", labels)
     save(out / "audit.json", report)
     if not labels:
@@ -282,8 +268,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=Path("work"))
-    parser.add_argument("--legacy", type=Path)
     parser.add_argument("--window", type=int, default=10)
     args = parser.parse_args()
-    print(json.dumps(prepare(args.data, args.out, args.window, args.legacy),
+    print(json.dumps(prepare(args.data, args.out, args.window),
                      indent=2, ensure_ascii=False))

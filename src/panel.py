@@ -1,17 +1,10 @@
-"""Three scoped reviewers. The first vote is sealed before any cross-check."""
 import json
-import math
-import random
-from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
-from statistics import mean
 
-from closed_set import BALANCED, OPTIONS
-from collaboration import ANSWERS, MIN_PROB, TEMPERATURE, Mode, detailed
-from diagnose_links import describe_profile
-from focused_team import FocusedTeam
-from frozen_roles import choices
+from frozen_roles import BALANCED, choices
+from collaboration import ANSWERS, Team, detailed, probability, vote
+from link_profile import describe_profile
 from memory import Archive
 from panel_tools import ROLES, TOOLS, streams
 from prepare import read
@@ -29,22 +22,8 @@ TASK = "请综合全局观测选择完整场景，允许并发。缺测不代表
 class Variant:
     angles: bool = True
     scoped: bool = True
-    notes: bool = True
-    recheck: bool = True
-    greedy: bool = False
 
 
-MODES = {
-    "full": Variant(),
-    "no_notes": Variant(notes=False),
-    "angles": Variant(scoped=False, notes=False),
-    "common": Variant(angles=False, scoped=False, notes=False),
-    "no_recheck": Variant(recheck=False),
-    "greedy": Variant(greedy=True),
-}
-
-# Same three tool runs and same per-domain lookups in all four cells. Only
-# access to these outputs and the instruction identifying the viewpoint vary.
 FACTORIAL = {
     "A": Variant(angles=False, scoped=False),
     "B": Variant(angles=True, scoped=False),
@@ -87,8 +66,6 @@ def offices(library, folder=None):
 
 
 def visible_note(role, mode, notes):
-    if not mode.notes:
-        return None
     if mode.scoped:
         return notes[role]
     selected = [notes[r] for r in ROLES if notes[r] is not None]
@@ -101,7 +78,7 @@ def visible_note(role, mode, notes):
 
 def instructions(role, mode, findings, note, report, profile, turn):
     system = (VIEWS[role] if mode.angles else COMMON) + TASK
-    if mode.notes and note:
+    if note:
         system += ("本岗位经验，仅供核查：" if mode.scoped else "共享经验，仅供核查：") + note["note"]
     evidence = detailed(report["flags"])
     if mode.scoped and not turn:
@@ -114,45 +91,20 @@ def instructions(role, mode, findings, note, report, profile, turn):
     return system, evidence + "\n哪项与以上观测最符合？"
 
 
-def probability(logits):
-    if len(logits) != len(OPTIONS) or not all(map(math.isfinite, logits)):
-        raise ValueError("Expected five finite scores")
-    weights = [math.exp((x-max(logits))/TEMPERATURE) for x in logits]
-    return [v/sum(weights) for v in weights]
-
-
-def vote(scores, seed, greedy=False):
-    if set(scores) != set(ROLES):
-        raise ValueError("A different distribution from each of the three desks is required")
-    distributions = [probability(scores[r]) for r in ROLES]
-    if greedy:
-        picks = [p.index(max(p)) for p in distributions]
-    else:
-        picks = [random.Random(f"{seed}/{j}").choices(range(len(p)), weights=p, k=1)[0]
-                 for j, p in enumerate(distributions)]
-    winner, n = Counter(picks).most_common(1)[0]
-    probs = [mean(x) for x in zip(*distributions)]
-    failure = ("no_majority" if n < 2 else
-               "low_probability" if probs[winner] < MIN_PROB else None)
-    return dict(votes=picks, probabilities=probs, support=n, failure=failure,
-                choice=winner if not failure else None)
-
-
-class Panel(FocusedTeam):
+class Panel(Team):
     def __init__(self, engine, library, record, sequence, desks, mode):
-        super().__init__(engine, library, Mode(), record, sequence, "full")
+        super().__init__(engine, library, record, sequence)
         self.desks, self.config = desks, mode
-        self.rounds = {}
 
     def prepare_round(self, turn):
-        if turn in self.rounds:
-            return self.rounds[turn]
+        if turn in self.reports:
+            return self.reports[turn]
         if turn:
             self.board.reset("review_disagreement")
         src = self.board.read("source")
         flow = streams(json.loads(src["windows"]))
         findings = {r: self.desks[r].measure(flow) for r in ROLES}
-        notes = {r: self.desks[r].retrieve(findings[r]) for r in ROLES} if self.config.notes else {}
+        notes = {r: self.desks[r].retrieve(findings[r]) for r in ROLES}
         graph = {"plan": ((), self.plan),
                  "collect": (("plan",), lambda plan: self.collect(plan, turn))}
         secret = {}
@@ -177,26 +129,12 @@ class Panel(FocusedTeam):
         graph["sealed"] = (ROLES, lambda *results: all(x["sealed"] for x in results))
         if not self.board.request("sealed", graph):
             raise ValueError("A review was not sealed")
-        self.rounds[turn] = (secret, self.board.request("collect", graph),
+        self.reports[turn] = (secret, self.board.request("collect", graph),
                              self.board.request("plan", graph), list(self.calls), list(self.board.trace))
-        return self.rounds[turn]
+        return self.reports[turn]
 
-    def run(self, seed, mode=None):
-        mode = mode or self.config
-        if replace(mode, greedy=self.config.greedy, recheck=self.config.recheck) != self.config:
-            raise ValueError("Cannot reuse scores across different prompts")
-        attempts = []
-        for turn in range(1+int(mode.recheck)):
-            secret, report, plan, calls, trace = self.prepare_round(turn)
-            section = vote({r: s["logits"] for r, s in secret.items()},
-                           f"{seed}/{self.sequence}/{turn}", mode.greedy)
-            divided = len(set(section["votes"])) > 1
-            retry = bool(not turn and mode.recheck and (divided or section["failure"]))
-            attempts.append(dict(report=report, reviewers=secret, retry=retry, **section))
-            if not retry:
-                break
-        k = section["choice"]
-        return {"id": self.record["id"], "status": "ok" if k is not None else "abstain",
-                "faults": list(OPTIONS[k][0]) if k is not None else [], "nodes": [], "class": k,
-                "attempts": attempts, "plan": plan, "trace": trace, "calls": calls,
-                "escalate": section["failure"]}
+    def assess(self, reviews, seed, turn):
+        decision = vote({r: s["logits"] for r, s in reviews.items()}, seed)
+        divided = len(set(decision["votes"])) > 1
+        retry = bool(not turn and (divided or decision["failure"]))
+        return dict(reviewers=reviews, retry=retry, **decision), retry

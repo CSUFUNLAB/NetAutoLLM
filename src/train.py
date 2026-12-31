@@ -1,4 +1,3 @@
-"""Single-GPU, response-only LoRA SFT. One immutable backbone, independent adapters."""
 import argparse
 import hashlib
 import math
@@ -172,7 +171,7 @@ if __name__ == "__main__":
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     parser = argparse.ArgumentParser()
     parser.add_argument("--base", type=Path, default=Path("../llama8").resolve())
-    parser.add_argument("--corpus", type=Path, default=Path("synthetic/examples.jsonl"))
+    parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--roles", nargs="+", choices=list(ROLES))
     parser.add_argument("--rank", type=int, default=16)

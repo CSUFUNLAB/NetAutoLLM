@@ -1,4 +1,3 @@
-"""Compute episode dynamics using per-link, clock-local windows. Never read the labels."""
 import argparse
 import gzip
 import hashlib
@@ -72,6 +71,34 @@ def describe(items):
               "max_p95": peak("rate95"), "typical": median(client_rates) if client_rates else None,
               "max_p50": peak("rate50"), "loss": peak("loss50")}
     return {k: round(v, 2) if v is not None else None for k, v in values.items()}
+
+
+def flag(value, threshold):
+    return None if value is None else value >= threshold
+
+
+def symptoms(p, scale=1.):
+    # Pilot cutoffs are deliberately exposed. Never use family, ID, day or presence of log files.
+    rate = p["max_p95"]
+    ratio = rate / p["typical"] if p["typical"] and rate is not None else None
+    extreme = flag(ratio, 10 * scale) or flag(rate, 10000 * scale)
+    raised = flag(ratio, 3 * scale) or flag(rate, 1000 * scale)
+    return {"early": flag(p["early"], 60 * scale), "lag": flag(p["rtt_gain"], 200 * scale),
+            "loss": flag(p["loss"], 5 * scale),
+            "load": None if rate is None else "extreme" if extreme else "raised" if raised else "usual"}
+
+
+def describe_profile(p):
+    def display(k):
+        return "缺测" if p[k] is None else str(round(p[k], 1))
+    ratio = p["max_p95"]/p["typical"] if p["typical"] and p["max_p95"] is not None else None
+    multiplier = "缺测" if ratio is None else f"{ratio:.1f}倍"
+    return (f"单链路吞吐常态 {display('typical')} kbps，最高链路的第95百分位为 {display('max_p95')} kbps"
+            f"（常态的{multiplier}）。各链路中位吞吐的最大值为 {display('max_p50')} kbps。\n"
+            f"往返时延增幅最大的链路，初段中位数 {display('rtt_before')} ms，"
+            f"末段中位数 {display('rtt_after')} ms，增量 {display('rtt_gain')} ms。\n"
+            f"各接收链路的丢包率中位数最高 {display('loss')}%。"
+            f"同一接收端相对其他链路最早停止传输的时间差 {display('early')} 秒。")
 
 
 def build(folder, out):

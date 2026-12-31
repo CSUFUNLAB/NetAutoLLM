@@ -1,20 +1,18 @@
-"""Offline behavior tree for the five observed scenarios. No training or device actions."""
 import gzip
 import hashlib
 import json
 import math
 import random
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from statistics import mean
+from panel_tools import ROLES as REVIEWERS
 
-from closed_set import BALANCED, OPTIONS
-from diagnose_links import describe_profile
+from frozen_roles import BALANCED, OPTIONS, choices
 from dual_pool import Board, describe
-from experts import ROLES
-from frozen_roles import choices
+from experts import ROLES, GUIDES
 from link_profile import aggregate, describe as profile_of
 from prepare import read, rows
-from symptoms import symptoms
+from link_profile import symptoms, describe_profile
 
 ANSWERS = [
     "正常运行，负载平稳，质量和连续性没有明显问题",
@@ -27,20 +25,6 @@ FOCUS = ["连接连续性", "吞吐强度", "时延与丢包"]
 TEMPERATURE = .5
 MIN_PROB = .5
 SEEDS = tuple(range(10))
-
-
-@dataclass(frozen=True)
-class Mode:
-    public: bool = True
-    private: bool = True
-    voters: int = 3
-    greedy: bool = False
-    rounds: int = 2
-
-
-MODES = {"full": Mode(), "no_public": Mode(public=False), "no_private": Mode(private=False),
-         "single": Mode(voters=1), "greedy": Mode(voters=1, greedy=True, rounds=1),
-         "no_retry": Mode(rounds=1)}
 
 
 def dataset(data):
@@ -77,25 +61,25 @@ def dataset(data):
     return records, settings
 
 
-def majority(logits, voters, seed, greedy=False):
-    if voters <= 0 or voters % 2 == 0 or (greedy and voters != 1):
-        raise ValueError("Expected odd number of voters, one for greedy")
-    weights = [math.exp((v - max(logits))/TEMPERATURE) for v in logits]
-    probs = [v / sum(weights) for v in weights]
-    if greedy:
-        picks = [logits.index(max(logits))]
-    else:
-        # Separate streams with common random numbers for paired ablations.
-        picks = [random.Random(f"{seed}/{j}").choices(range(len(probs)), weights, k=1)[0]
-                 for j in range(voters)]
+def probability(logits):
+    if len(logits) != len(OPTIONS) or not all(map(math.isfinite, logits)):
+        raise ValueError("Expected five finite scores")
+    weights = [math.exp((x-max(logits))/TEMPERATURE) for x in logits]
+    return [v/sum(weights) for v in weights]
+
+
+def vote(scores, seed):
+    if set(scores) != set(REVIEWERS):
+        raise ValueError("Expected all three reviewer roles")
+    distributions = [probability(scores[r]) for r in REVIEWERS]
+    picks = [random.Random(f"{seed}/{j}").choices(range(len(p)), weights=p, k=1)[0]
+             for j, p in enumerate(distributions)]
     winner, n = Counter(picks).most_common(1)[0]
-    failure = None
-    if n <= voters//2:
-        failure = "no_majority"
-    elif not greedy and probs[winner] < MIN_PROB:
-        failure = "low_probability"
+    probs = [mean(x) for x in zip(*distributions)]
+    failure = ("no_majority" if n < 2 else
+               "low_probability" if probs[winner] < MIN_PROB else None)
     return dict(votes=picks, probabilities=probs, support=n, failure=failure,
-                choice=None if failure else winner)
+                choice=winner if not failure else None)
 
 
 def observed(v):
@@ -116,20 +100,23 @@ def handoff(s):
 
 
 class Team:
-    def __init__(self, engine, library, mode, record, sequence):
+    def __init__(self, engine, library, record, sequence):
         self.model = engine
-        self.mode = mode
         self.sequence = sequence
         self.record = record
-        self.board = Board(record["source"], mode.public)
-        self.private = {name: library.session(name, mode.private) for name in ROLES}
+        self.board = Board(record["source"])
+        self.private = {name: library.session(name) for name in library.stores}
         self.calls = []
         self.reports = {}
 
     def context(self, role, key, tool, arg):
         view = self.private[role]
         guide, count = view.context(key)
-        extra = view.use(tool, arg) if view.enabled else ""
+        extra = view.use(tool, arg)
+        if role == "analyst":
+            guide = guide.removeprefix(GUIDES[role])
+            if arg is not True:
+                extra = ""
         return "你是网络运维" + ROLES[role] + "。" + guide + extra, count
 
     def select(self, role, ctx, question, answers, orders=None):
@@ -139,7 +126,7 @@ class Team:
         return scores
 
     def plan(self):
-        src = self.board.read("source") if self.mode.public else self.record["source"]
+        src = self.board.read("source")
         missing = None in src["profile"].values()
         query = "network with incomplete measurements" if missing else "network with many nodes and multiple flows"
         ctx = self.context("planner", query, "prioritize", missing)
@@ -151,7 +138,7 @@ class Team:
         return {"strategy": scores.index(max(scores))}
 
     def collect(self, plan, turn):
-        src = self.board.read("source") if self.mode.public else self.record["source"]
+        src = self.board.read("source")
         scan = bool(turn or plan["strategy"])
         if scan:
             links = aggregate(json.loads(src["windows"]))
@@ -167,24 +154,15 @@ class Team:
         first = scores.index(max(scores))
         brief = {"summary": handoff(flags), "early": flags["early"], "focus": FOCUS[first],
                  "window_check": scan}
-        if self.mode.public:
-            brief["flags"] = flags
+        brief["flags"] = flags
         return brief
 
     def analyze(self, report, turn):
-        # This role gets only the handoff when public memory is disabled.
-        if self.mode.public:
-            src = self.board.read("source")
-            assert self.board.status()["collect"] == "done"
-            content = detailed(report["flags"])
-            query = describe(report["flags"])
-            if report["window_check"]:
-                content += "\n窗口复核：" + describe_profile(src["profile"])
-        else:
-            content = report["summary"]
-            query = ("connection stopped early" if report["early"] else
-                     {"吞吐强度": "unusually high throughput", "时延与丢包": "persistent delay or packet loss",
-                      "连接连续性": "network measurements"}[report["focus"]])
+        src = self.board.read("source")
+        content = detailed(report["flags"])
+        query = describe(report["flags"])
+        if report["window_check"]:
+            content += "\n窗口复核：" + describe_profile(src["profile"])
         system, count = self.context("analyst", query, "check_interruption", report["early"])
         system += "根据链路测量判断故障，明确的单链路中断优先。缺测不代表异常。"
         question = "整理专家建议复核" + report["focus"] + "，请独立核对全部证据。\n" + content
@@ -206,16 +184,20 @@ class Team:
                                   list(self.calls), list(self.board.trace))
         return self.reports[turn]
 
+    def assess(self, scores, seed, turn):
+        decision = vote(dict.fromkeys(REVIEWERS, scores), seed)
+        return decision, bool(decision["failure"])
+
     def run(self, seed):
         attempts = []
-        for turn in range(self.mode.rounds):
+        for turn in range(2):
             scores, report, plan, calls, trace = self.prepare_round(turn)
-            vote = majority(scores, self.mode.voters, f"{seed}/{self.sequence}/{turn}", self.mode.greedy)
-            attempts.append(dict(report=report, **vote))
-            if not vote["failure"]:
+            decision, retry = self.assess(scores, f"{seed}/{self.sequence}/{turn}", turn)
+            attempts.append(dict(report=report, **decision))
+            if not retry:
                 break
-        k = vote["choice"]
+        k = decision["choice"]
         return {"id": self.record["id"], "status": "ok" if k is not None else "abstain",
                 "faults": list(OPTIONS[k][0]) if k is not None else [], "nodes": [], "class": k,
                 "attempts": attempts, "plan": plan, "trace": trace, "calls": calls,
-                "escalate": vote["failure"]}
+                "escalate": decision["failure"]}

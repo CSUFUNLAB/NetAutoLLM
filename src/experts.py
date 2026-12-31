@@ -1,4 +1,3 @@
-"""Typed prompts shared by training and online replay."""
 from prepare import dumps
 
 ROLES = {

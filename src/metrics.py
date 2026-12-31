@@ -1,4 +1,3 @@
-"""One vote per independent capture. No division by missing classes."""
 import argparse
 import re
 from collections import Counter

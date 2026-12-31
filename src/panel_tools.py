@@ -1,4 +1,3 @@
-"""Domain-specific, label-blind window checks. No paths, absolute times or node IDs in reports."""
 from collections import defaultdict
 from dataclasses import dataclass
 from statistics import median

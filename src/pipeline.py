@@ -1,4 +1,3 @@
-"""Offline behavior tree. Only typed data transformations can be invoked."""
 from collections import Counter
 from statistics import mean
 from time import perf_counter
