@@ -1,138 +1,11 @@
-"""Six-expert offline network management. Only observations reach the experts."""
-import json
-import math
+import subprocess
 from collections import Counter
 from statistics import mean
 
-FAULTS = {"appdown", "traffic", "delayloss", "nodedown", "signal", "cpu", "firewall"}
-
-
-def dumps(x):
-    return json.dumps(x, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-
-
-ROLES = {
-    "planner": "统筹专家",
-    "collector": "数据整理专家",
-    "analyst": "分析与诊断专家",
-    "executor": "执行专家",
-    "tester": "测试专家",
-    "reviewer": "复盘专家",
-}
-TOOLS = {"link": ["kbps", "zero_pct", "tail_ratio", "peak_ratio", "loss_max",
-                  "rtt_max", "jitter_max", "retry_max", "gap_pct", "early_end_s", "check_jitter"],
-         "device": ["cpu_max", "signal_min"], "flow": ["pps_max"]}
-GUIDES = {
-    "planner": "依照可用数据选择采集工具，覆盖异常检测、根因定位与离线缓解评审。",
-    "collector": "对比节点与邻居，优先报告异常值。缺失不等于零，不虚构记录。",
-    "analyst": "结合拓扑交叉核验，区分受影响节点和源头。单个节点提前停止传输且相邻节点仍在工作时，检查该节点应用。考虑多故障或正常状态。证据不足则低置信。",
-    "executor": "只提出可回滚的离线缓解建议，描述影响范围与验收指标，禁止提供系统命令。",
-    "tester": "独立审查范围、可逆性、可行性、成本与风险。不安全就要求修正。",
-    "reviewer": "概括症状、诊断路径和待验证措施。不得把拟议效果说成已发生。",
-}
-SCHEMA = {
-    "planner": '选择输入中可用工具的非空子集。格式 {"tools":["link","flow","device"]}',
-    "collector": '格式 {"summary":"精简的观测摘要","focus":[重点节点整数编号]}',
-    "analyst": '分类仅限 appdown 应用崩溃、traffic 异常流量、delayloss 时延或丢包、'
-               'nodedown 节点宕机、signal 弱信号、cpu 过载、firewall 配置错误。'
-               '正常时 faults 和 nodes 均为空数组。异常时 nodes 按根因可能性降序列出1至3个观测节点整数编号。'
-               'confidence 为0至1的数值。格式 {"faults":[],"nodes":[],"confidence":0.9}',
-    "executor": '格式 {"plan":"离线建议","check":"如何验收","rollback":"回退方式"}',
-    "tester": '格式 {"approve":true,"feedback":"简短审核意见"}',
-    "reviewer": '按主题、逻辑、覆盖、可理解性分别打0至10分。格式 {"case":"简明经验","scores":[8,8,8,8]}',
-}
-UNITS = ("kbps 为吞吐中位数，zero_pct 为低吞吐窗口百分比，tail_ratio 为末段与初段吞吐比，"
-         "peak_ratio 为峰值与中位数比，loss_max 为丢包百分比，rtt_max 和 jitter_max 单位毫秒，"
-         "retry_max 为重传数，cpu_max 和 signal_min 为百分制，pps_max 为流每秒包数峰值。"
-         "early_end_s 为比各节点结束时刻中位数早停的秒数，gap_pct 为观测区间空窗百分比。"
-         "check_jitter 表示抖动超过窗口长度，可能有测量问题，不能单凭它归因。")
-
-
-def messages(role, payload, examples=()):
-    system = "你是网络运维" + ROLES[role] + "。只返回一个合法 JSON 对象，不加代码围栏。"
-    system += GUIDES[role]
-    if examples:
-        system += "历史经验仅作参考：" + dumps(examples)
-    if role in ("analyst", "collector"):
-        system += UNITS
-    return [{"role": "system", "content": system + SCHEMA[role]},
-            {"role": "user", "content": dumps(payload)}]
-
-
-def available(nodes):
-    keys = {k for row in nodes.values() for k in row}
-    return [tool for tool, fields in TOOLS.items() if keys.intersection(fields)]
-
-
-def observe(evidence, tools):
-    keys = {k for t in tools for k in TOOLS[t]}
-    return {"nodes": {i: {k: v for k, v in d.items() if k in keys}
-                      for i, d in evidence["nodes"].items()}, "edges": evidence["edges"]}
-
-
-def plan_input(evidence):
-    return {"task": "检查异常、定位根因、审查缓解建议",
-            "available": available(evidence["nodes"]), "count": len(evidence["nodes"])}
-
-
-def signature(evidence):
-    """Describe measured symptoms, omitting capture identity, node IDs and predictions."""
-    groups = []
-    for row in evidence["nodes"].values():
-        for k, value in row.items():
-            bucket = int(math.log2(1 + max(0, value)))
-            groups.append(f"{k}={bucket}")
-    return " ".join(sorted(groups))
-
-
-class Archive:
-    def __init__(self, encoder=None):
-        self.entries = []
-        self.cache = {}
-        self.encoder = encoder
-        if encoder:
-            from transformers import AutoModel, AutoTokenizer
-            self.tokenizer = AutoTokenizer.from_pretrained(encoder, local_files_only=True)
-            self.model = AutoModel.from_pretrained(encoder, local_files_only=True, use_safetensors=True).eval()
-
-    def vector(self, text):
-        if text not in self.cache:
-            if self.encoder:
-                import torch
-                inp = self.tokenizer(text, return_tensors="pt", max_length=512, truncation=True)
-                with torch.inference_mode():
-                    x = self.model(**inp).last_hidden_state.mean(1)[0]
-                    self.cache[text] = dict(enumerate(x.tolist()))
-            else:
-                self.cache[text] = dict(Counter(text.split()))
-        return self.cache[text]
-
-    def nearest(self, role, key):
-        x = self.vector(key)
-        def norm(a):
-            return math.sqrt(sum(v*v for v in a.values()))
-        def cosine(y):
-            return sum(v*y.get(t, 0.) for t, v in x.items()) / (norm(x)*norm(y) or 1)
-        return max(((cosine(self.vector(e["signature"])), i) for i, e in enumerate(self.entries)
-                    if e["role"] == role), default=(0., None))
-
-    def lookup(self, role, key):
-        if not self.entries:
-            return []
-        sim, idx = self.nearest(role, key)
-        return [self.entries[idx]["case"]] if idx is not None and sim >= .3 else []
-
-    def update(self, role, key, case, scores):
-        sim, idx = self.nearest(role, key)
-        item = {"role": role, "signature": key, "case": case, "scores": scores}
-        action = "keep"
-        if sim < .3:
-            self.entries.append(item)
-            action = "append"
-        elif idx is not None and sim > .8 and sum(scores) > sum(self.entries[idx]["scores"]):
-            self.entries[idx] = item
-            action = "replace"
-        return {"similarity": round(sim, 4), "action": action}
+from data import FAULTS
+from experts import messages, observe, plan_input
+from memory import signature
+from mitigation import ExecutionExpert, target_policy
 
 
 def valid_nodes(items, ids):
@@ -174,15 +47,18 @@ def valid_strings(obj, fields):
     return all(isinstance(obj.get(k), str) and obj[k].strip() for k in fields)
 
 
-def manage(event, model, memory, *, votes=3, online=False):
+def manage(event, model, memory, *, votes=3, online=False, backend="loopback", scripts=None, lab=None,
+           rounds=2, threshold=.5, public_pool=True, private_pool=True, diagnostic_only=False):
     """One event shares observations and reports. Only reviewed cases persist."""
+    if votes < 1 or votes % 2 == 0 or rounds < 1 or not 0 <= threshold <= 1:
+        raise ValueError("Invalid voting configuration")
     observation = {"nodes": event["nodes"], "edges": event["edges"]}
     ids = set(map(int, observation["nodes"]))
     key = signature(observation)
 
     def ask(role, payload):
-        cases = memory.lookup(role, key)
-        chat = messages(role, payload, cases)
+        cases = memory.lookup(role, key) if private_pool else []
+        chat = messages(role, payload, private=private_pool, examples=cases)
         if role == "analyst":
             return model.ask(role, chat, votes)
         return model.ask(role, chat, 1)[0]
@@ -193,15 +69,20 @@ def manage(event, model, memory, *, votes=3, online=False):
         tools = task["available"]
 
     result = dict(id=event["id"], status="abstain", faults=[], nodes=[], mitigation="not_started")
-    for selected in (tools, task["available"]):
+    result["texts"] = {"decomposition": "采集 " + "、".join(tools) + "，分析诊断，定位根因，缓解与复盘"}
+    for turn in range(rounds):
+        selected = tools if turn == 0 else task["available"]
         public = observe(observation, selected)
         report = ask("collector", public)
         if valid_strings(report, ["summary"]) and valid_nodes(report.get("focus"), ids):
             report = dict(summary=report["summary"][:600], focus=report["focus"])
         else:
             report = dict(summary="", focus=[])
+        result["texts"]["summary"] = report["summary"]
+        if not public_pool:
+            public = {"observed_ids": sorted(ids)}
         public["report"] = report
-        diagnosis = vote(ask("analyst", public), ids)
+        diagnosis = vote(ask("analyst", public), ids, threshold)
         if diagnosis:
             break
     else:
@@ -212,29 +93,54 @@ def manage(event, model, memory, *, votes=3, online=False):
         result["mitigation"] = "not_required"
         return result
 
-    # A proposed change remains offline and must include a test and rollback.
-    public = {"diagnosis": {k: diagnosis[k] for k in ("faults", "nodes", "confidence")},
-              "report": report}
-    fields = ("plan", "check", "rollback")
+    if diagnostic_only:
+        result["mitigation"] = "skipped"
+        return result
+    policy = target_policy(observation["nodes"], diagnosis, backend, lab)
+    if policy is None:
+        result.update(mitigation="manual_review", reason="unsupported_fault_missing_pps_or_unapproved_target")
+        return result
+
+    context = {"diagnosis": diagnosis, "policy": policy}
+    if public_pool:
+        context["report"] = report
+    expert = ExecutionExpert(ask, policy)
+    result.update(policy=policy, checks=[])
     feedback = {}
-    for _ in range(2):
-        candidate = ask("executor", {**public, **feedback})
-        if not valid_strings(candidate, fields):
-            feedback = {"feedback": "请补全范围、验收和回退方式"}
+    for _ in range(rounds):
+        try:
+            proposal = expert.generate(context, feedback)
+        except ValueError as exc:
+            feedback = {"feedback": str(exc)}
+            result["checks"].append(dict(approve=False, **feedback))
             continue
-        proposal = {k: candidate[k][:700] for k in fields}
-        check = ask("tester", {**public, "proposal": proposal})
-        if check.get("approve") is True and valid_strings(check, ["feedback"]):
+        checked = ask("tester", {**context, "proposal": proposal})
+        approved = checked.get("approve") is True and valid_strings(checked, ["feedback"])
+        feedback = {"feedback": str(checked.get("feedback", "重新评估风险"))[:400]}
+        result["checks"].append(dict(approve=approved, **feedback))
+        if approved:
             break
-        feedback = {"feedback": str(check.get("feedback", "重新评估风险"))[:400]}
     else:
         result["mitigation"] = "manual_review"
         return result
 
-    result.update(mitigation="reviewed_offline", proposal=proposal)
-    review = ask("reviewer", {**public, "proposal": proposal, "approved": True})
+    result["proposal"] = proposal
+    result["texts"]["plan"] = proposal["plan"]
+    try:
+        receipt = expert.execute(proposal["script"], scripts)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        result.update(mitigation="execution_failed", reason=str(exc)[:480])
+        return result
+    result["execution"] = receipt
+    if receipt.get("verified") is not True or receipt.get("restored") is not True:
+        result["mitigation"] = "verification_failed"
+        return result
+
+    result["mitigation"] = "executed_verified"
+    review = ask("reviewer", {**context, "proposal": proposal, "execution": receipt})
+    result["review"] = review
     scores = review.get("scores")
-    if (online and valid_strings(review, ["case"]) and isinstance(scores, list)
+    if (online and private_pool and valid_strings(review, ["case"]) and isinstance(scores, list)
             and len(scores) == 4 and all(type(v) in (int, float) and 0 <= v <= 10 for v in scores)):
         result["memory"] = memory.update("analyst", key, review["case"][:500], scores)
     return result
